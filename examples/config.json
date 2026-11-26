@@ -1,0 +1,27 @@
+{
+  "listen": 8080,
+  "keepAlive": "2h",
+  "maxBodyBytes": 16777216,
+  "longPromptTokens": 4000,
+  "longAgingSeconds": 45,
+  "charsPerToken": { "cyrillic": 2.9, "other": 4.0 },
+  "defaultNumPredict": 2048,
+  "deadlineSeconds": { "interactive": 120, "batch": 900 },
+  "upstreamMaxSeconds": 900,
+  "drainSeconds": 280,
+  "probeSeconds": 10,
+  "backends": [
+    {
+      "name": "local",
+      "url": "http://localhost:11434",
+      "tokenEnv": null,
+      "maxInFlight": 4,
+      "reserveInteractive": 1,
+      "embedMaxInFlight": 2,
+      "models": {
+        "llama3.1:8b": { "context": 8192 },
+        "bge-m3:latest": { "context": 8192, "embed": true }
+      }
+    }
+  ]
+}

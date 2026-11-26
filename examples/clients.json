@@ -1,0 +1,18 @@
+{
+  "clients": [
+    {
+      "name": "app-one",
+      "keySha256": "0000000000000000000000000000000000000000000000000000000000000001",
+      "classes": ["interactive", "batch"],
+      "defaultClass": "interactive",
+      "maxQueued": 20
+    },
+    {
+      "name": "app-two",
+      "keySha256": "0000000000000000000000000000000000000000000000000000000000000002",
+      "classes": ["batch"],
+      "defaultClass": "batch",
+      "maxQueued": 50
+    }
+  ]
+}
