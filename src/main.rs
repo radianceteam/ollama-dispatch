@@ -39,6 +39,12 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Writes CLI output without panicking when stdout is closed early (`... | head -1`).
+fn print_quietly(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().lock().write_all(s.as_bytes());
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,8 +55,6 @@ async fn main() {
                 fail("new-key needs a client name")
             };
             let key = random_key().unwrap_or_else(|e| fail(&e));
-            println!("Key (give it to the client, it is not stored anywhere):\n{key}\n");
-            println!("Entry for clients.json (adjust classes and limits):");
             let entry = serde_json::json!({
                 "name": name,
                 "keySha256": sha256_hex(key.as_bytes()),
@@ -58,17 +62,18 @@ async fn main() {
                 "defaultClass": "batch",
                 "maxQueued": 50,
             });
-            println!(
-                "{}",
+            print_quietly(&format!(
+                "Key (give it to the client, it is not stored anywhere):\n{key}\n\n\
+                 Entry for clients.json (adjust classes and limits):\n{}\n",
                 serde_json::to_string_pretty(&entry).unwrap_or_default()
-            );
+            ));
         }
         Some("hash-key") => {
             let mut s = String::new();
             if std::io::stdin().read_to_string(&mut s).is_err() {
                 fail("cannot read stdin");
             }
-            println!("{}", sha256_hex(s.trim().as_bytes()));
+            print_quietly(&format!("{}\n", sha256_hex(s.trim().as_bytes())));
         }
         _ => {
             eprintln!("{USAGE}");
