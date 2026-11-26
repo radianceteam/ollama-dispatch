@@ -46,6 +46,9 @@ get "$base/$file.sha256" "$tmp/$file.sha256" || fail "download failed: $base/$fi
 (cd "$tmp" && sha256sum -c "$file.sha256" >/dev/null 2>&1) || fail "checksum mismatch, not installing"
 chmod 755 "$tmp/$file"
 
+if [ ! -d "$PREFIX" ]; then
+    mkdir -p "$PREFIX" 2>/dev/null || { command -v sudo >/dev/null 2>&1 && sudo mkdir -p "$PREFIX"; } || fail "cannot create $PREFIX"
+fi
 if [ -w "$PREFIX" ]; then
     mv "$tmp/$file" "$PREFIX/ollama-dispatch"
 elif command -v sudo >/dev/null 2>&1; then
