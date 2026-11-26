@@ -6,6 +6,7 @@
   "longAgingSeconds": 45,
   "charsPerToken": { "cyrillic": 2.9, "other": 4.0 },
   "defaultNumPredict": 2048,
+  "guardMargin": 0.10,
   "deadlineSeconds": { "interactive": 120, "batch": 900 },
   "upstreamMaxSeconds": 900,
   "drainSeconds": 280,

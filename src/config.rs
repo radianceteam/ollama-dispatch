@@ -119,6 +119,9 @@ pub struct Config {
     pub chars_per_token: CharsPerToken,
     #[serde(default = "d_num_predict")]
     pub default_num_predict: u64,
+    /// Safety margin (a fraction) added to the token estimate by the context guard.
+    #[serde(default = "d_guard_margin")]
+    pub guard_margin: f64,
     #[serde(default)]
     pub deadline_seconds: Deadlines,
     #[serde(default = "d_upstream_max")]
@@ -144,6 +147,9 @@ fn d_long_tokens() -> u64 {
 }
 fn d_aging() -> f64 {
     45.0
+}
+fn d_guard_margin() -> f64 {
+    0.10
 }
 fn d_num_predict() -> u64 {
     2048
@@ -195,6 +201,9 @@ impl Config {
         }
         if self.default_num_predict == 0 {
             return Err("defaultNumPredict must be above 0".into());
+        }
+        if !self.guard_margin.is_finite() || !(0.0..=1.0).contains(&self.guard_margin) {
+            return Err("guardMargin must be a fraction from 0 to 1 (for example 0.10)".into());
         }
         for (what, v) in [
             ("longAgingSeconds", self.long_aging_seconds),

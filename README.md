@@ -86,8 +86,8 @@ On `/api/*` an error is `{"error": "<what to do>"}`. On `/v1/*` it is OpenAI's
 | 502 | The model server failed after the request started (connection lost, time limit). | Retry if it is safe for you to repeat the call. |
 | other | Ollama's own status, relayed as is (for example 400 for a bad body). | |
 
-The context guard estimates tokens from characters (Cyrillic and other text use different
-ratios), so it is approximate. If a stream breaks after it started, the stream ends with an
+The context guard estimates tokens from characters (digits, Cyrillic and other text use different
+ratios) and adds a safety margin (`guardMargin`), so it is approximate. If a stream breaks after it started, the stream ends with an
 error line (`{"error": "..."}` on `/api`, a `data: {"error": ...}` event on `/v1`).
 
 ### Streaming and non-streaming
@@ -149,7 +149,8 @@ anywhere) and a ready `clients.json` entry holding its sha256. The clients file 
 | `maxBodyBytes` | Request body limit (413 above). |
 | `longPromptTokens` | An estimated input at or above this is a "long" request. |
 | `longAgingSeconds` | A long request waiting this long no longer yields to interactive work. |
-| `charsPerToken` | Characters per token for the estimate: Cyrillic and other text. |
+| `charsPerToken` | Characters per token for the estimate: Cyrillic and other text. Every decimal digit counts as one token, because tokenizers split digits one per token. |
+| `guardMargin` | Safety margin (a fraction from 0 to 1, default `0.10`) added to the estimate: the context guard refuses a request when `ceil(est * (1 + guardMargin)) + output > context`. `longPromptTokens` compares the plain estimate. |
 | `defaultNumPredict` | Output budget assumed by the context guard when the request sets none. |
 | `deadlineSeconds` | How long a request may wait in the queue, per class. |
 | `upstreamMaxSeconds` | Limit for one upstream call (prefill and generation together). |

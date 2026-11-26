@@ -8,6 +8,10 @@ use std::time::Duration;
 const M: &str = "qwen:latest";
 
 async fn one_backend(max: usize, reserve: usize, ctx: u64) -> (Mock, Disp) {
+    one_backend_with(max, reserve, ctx, json!({})).await
+}
+
+async fn one_backend_with(max: usize, reserve: usize, ctx: u64, over: Value) -> (Mock, Disp) {
     let mock = Mock::start(&[M]).await;
     let c = cfg(
         vec![backend(
@@ -17,7 +21,7 @@ async fn one_backend(max: usize, reserve: usize, ctx: u64) -> (Mock, Disp) {
             reserve,
             &[(M, ctx, false), ("bge:latest", 8192, true)],
         )],
-        json!({}),
+        over,
     );
     let d = start(c).await;
     (mock, d)
@@ -268,8 +272,8 @@ async fn t03_options_stripped_and_keep_alive_pinned() {
 
 #[tokio::test]
 async fn t04_context_guard() {
-    // Context 1000, assumed output 200.
-    let (mock, d) = one_backend(4, 1, 1000).await;
+    // Context 1000, assumed output 200, no margin (the margin has its own test below).
+    let (mock, d) = one_backend_with(4, 1, 1000, json!({"guardMargin": 0})).await;
     let chat = |n: usize, extra: Value| {
         let mut b = json!({"model": M, "messages": [{"role": "user", "content": "x".repeat(n)}], "stream": false});
         if let Value::Object(o) = extra {
@@ -370,6 +374,49 @@ async fn t04_context_guard() {
     // Refused requests never reached the mock: 200s only.
     assert_eq!(mock.received().len(), 4);
     d.stop().await;
+}
+
+#[tokio::test]
+async fn t04b_context_guard_margin_and_digits() {
+    // Default margin 10%: est 727 -> 800 + 200 = 1000 passes, est 728 -> 801 + 200 refused.
+    let (mock, d) = one_backend(4, 1, 1000).await;
+    let chat = |n: usize| json!({"model": M, "messages": [{"role": "user", "content": "x".repeat(n)}], "stream": false});
+    assert_eq!(
+        d.post("alpha", "/api/chat", &[], &chat(2908)).await.status,
+        200
+    );
+    let r = d.post("alpha", "/api/chat", &[], &chat(2912)).await;
+    assert_eq!(r.status, 413);
+    let msg = r.json()["error"].as_str().unwrap().to_string();
+    assert!(msg.contains("estimated, +10% margin"), "{msg}");
+    assert!(
+        msg.contains("728") && msg.contains("801") && msg.contains("1001"),
+        "{msg}"
+    );
+    // Digits are one token each: 780 digits + 200 = 980 passes without margin math, 920 digits do not.
+    let digits = |n: usize| json!({"model": M, "messages": [{"role": "user", "content": "7".repeat(n)}], "stream": false});
+    assert_eq!(
+        d.post("alpha", "/api/chat", &[], &digits(700)).await.status,
+        200
+    );
+    assert_eq!(
+        d.post("alpha", "/api/chat", &[], &digits(728)).await.status,
+        413
+    );
+    assert_eq!(mock.received().len(), 2);
+    d.stop().await;
+    // An invalid margin is refused at start.
+    let bad = cfg(
+        vec![backend(
+            "b",
+            "127.0.0.1:1".parse().unwrap(),
+            1,
+            0,
+            &[(M, 1000, false)],
+        )],
+        json!({"guardMargin": 1.5}),
+    );
+    assert!(ollama_dispatch::config::Config::from_json(&bad.to_string()).is_err());
 }
 
 #[tokio::test]

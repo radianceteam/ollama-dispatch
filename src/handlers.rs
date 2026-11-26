@@ -2,7 +2,7 @@
 
 use crate::auth::{bearer_token, find_client};
 use crate::config::{normalize_model, Class};
-use crate::estimate::{estimate_request, output_budget};
+use crate::estimate::{estimate_request, output_budget, with_margin};
 use crate::http::{error_response, full, json_response, read_limited, ReadError, Resp};
 use crate::log::Access;
 use crate::scheduler::{model_known, Job, Kind, Lane, Shared};
@@ -368,8 +368,11 @@ async fn queued(
         let (out, assumed) = output_budget(&body, v1, cfg.default_num_predict);
         let ctx = shared.pinned[&model].context;
         access.est = Some(est);
-        if est + out > ctx {
+        let est_m = with_margin(est, cfg.guard_margin);
+        if est_m + out > ctx {
             shared.count_413();
+            let pct = format!("{:.1}", cfg.guard_margin * 100.0);
+            let pct = pct.trim_end_matches('0').trim_end_matches('.');
             let field = if v1 {
                 "max_tokens"
             } else {
@@ -381,8 +384,8 @@ async fn queued(
                 format!("{field} is {out}")
             };
             let msg = format!(
-                "The request does not fit the model's context: about {est} tokens of input + {out} tokens for the answer ({how}) = {} tokens, but {model} has a context of {ctx} tokens. Ollama would silently drop the start of the prompt. Shorten the input, or set {field} lower.",
-                est + out
+                "The request does not fit the model's context: about {est} tokens of input (estimated, +{pct}% margin = {est_m}) + {out} tokens for the answer ({how}) = {} tokens, but {model} has a context of {ctx} tokens. Ollama would silently drop the start of the prompt. Shorten the input, or set {field} lower.",
+                est_m + out
             );
             return refuse(access, v1, 413, "context_length_exceeded", &msg, None);
         }
