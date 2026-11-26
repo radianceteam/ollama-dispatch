@@ -93,5 +93,7 @@ how to deploy.
 
 ## Credits & license
 
+Built by Radiance Team for [AgentsPodium](https://agentspodium.com) — hosting for AI agents.
+
 The fair-queue idea comes from [ollamaMQ](https://github.com/Chleba/ollamaMQ).
 [MIT](LICENSE) © 2026 Radiance Team. Same license as ollamaMQ.
