@@ -21,7 +21,28 @@ It cannot pre-empt a prefill that has already started. It can only avoid startin
 while short urgent work is waiting. For real isolation, give urgent work its own Ollama
 (a second backend in the config).
 
-The fair-queue idea comes from ollamaMQ; thanks to its authors.
+The fair-queue idea comes from [ollamaMQ](https://github.com/Chleba/ollamaMQ); thanks to its
+authors.
+
+## Why
+
+Ollama runs requests in parallel slots, but a long prompt's prefill holds the others. We
+measured this on a CPU-only server with a 35B mixture-of-experts model and 4 slots:
+
+| A 282-token request | took |
+|---|---|
+| alone | 2.5–4.3 s |
+| arriving 3 s into an 11.9k-token prompt's prefill (40 s) | 42 s |
+| arriving during a 25.9k-token prefill (105 s) | 106 s |
+| arriving while the long request was already generating | 6.5 s |
+
+Two more surprises cost us real time:
+- Ollama silently drops the start of a prompt that does not fit the context.
+- One client asking for its own `num_ctx` reloads the model for everyone, and the next client
+  with the default reloads it back.
+
+When several apps share one Ollama, somebody has to decide who goes first, refuse what would
+break the server, and keep the rest of the API unchanged. That is this service.
 
 v1 is synchronous only (the HTTP request stays open until the answer is done).
 
