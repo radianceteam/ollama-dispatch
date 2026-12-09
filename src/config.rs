@@ -75,6 +75,48 @@ pub struct ModelCfg {
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreemptCfg {
+    #[serde(default)]
+    pub docker_label: Option<String>,
+    #[serde(default = "d_docker_socket")]
+    pub docker_socket: String,
+    #[serde(default = "d_docker_signal")]
+    pub docker_signal: String,
+    #[serde(default)]
+    pub http_hook: Option<String>,
+    #[serde(default)]
+    pub http_hook_token_env: Option<String>,
+    #[serde(default = "d_preempt_timeout")]
+    pub timeout_seconds: f64,
+    #[serde(default = "d_settle_millis")]
+    pub settle_millis: u64,
+    /// Resolved from `httpHookTokenEnv` at load time; never serialised or logged.
+    #[serde(skip)]
+    pub http_hook_token: Option<String>,
+}
+
+fn d_docker_socket() -> String {
+    "/var/run/docker.sock".into()
+}
+fn d_docker_signal() -> String {
+    "SIGKILL".into()
+}
+fn d_preempt_timeout() -> f64 {
+    10.0
+}
+fn d_settle_millis() -> u64 {
+    300
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GpuGroupCfg {
+    #[serde(default)]
+    pub preempt: Option<PreemptCfg>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackendCfg {
     pub name: String,
     pub url: String,
@@ -86,6 +128,12 @@ pub struct BackendCfg {
     pub reserve_interactive: usize,
     #[serde(default = "d_embed_max")]
     pub embed_max_in_flight: usize,
+    #[serde(default)]
+    pub gpu_group: Option<String>,
+    #[serde(default)]
+    pub gpu_priority: i32,
+    #[serde(default)]
+    pub unload_on_yield: bool,
     pub models: BTreeMap<String, ModelCfg>,
     /// Resolved from `tokenEnv` at load time; never serialised or logged.
     #[serde(skip)]
@@ -130,6 +178,8 @@ pub struct Config {
     pub drain_seconds: f64,
     #[serde(default = "d_probe")]
     pub probe_seconds: f64,
+    #[serde(default)]
+    pub gpu_groups: BTreeMap<String, GpuGroupCfg>,
     pub backends: Vec<BackendCfg>,
 }
 
@@ -225,6 +275,71 @@ impl Config {
         if self.backends.is_empty() {
             return Err("backends must list at least one backend".into());
         }
+        for (gname, gcfg) in &mut self.gpu_groups {
+            if gname.trim().is_empty() {
+                return Err("gpuGroups keys must not be empty".into());
+            }
+            if let Some(p) = &mut gcfg.preempt {
+                if p.docker_label
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                    && p.http_hook
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(format!(
+                        "gpuGroup {gname}: preempt requires dockerLabel and/or httpHook"
+                    ));
+                }
+                if !p.timeout_seconds.is_finite() || p.timeout_seconds <= 0.0 {
+                    return Err(format!(
+                        "gpuGroup {gname}: preempt.timeoutSeconds must be a number above 0"
+                    ));
+                }
+                if p.docker_label.is_some() {
+                    if p.docker_socket.trim().is_empty() {
+                        return Err(format!(
+                            "gpuGroup {gname}: preempt.dockerSocket must not be empty"
+                        ));
+                    }
+                    if p.docker_signal.trim().is_empty() {
+                        return Err(format!(
+                            "gpuGroup {gname}: preempt.dockerSignal must not be empty"
+                        ));
+                    }
+                }
+                if let Some(hook) = &p.http_hook {
+                    let uri: hyper::Uri = hook
+                        .parse()
+                        .map_err(|e| format!("gpuGroup {gname}: invalid preempt.httpHook: {e}"))?;
+                    match uri.scheme_str() {
+                        Some("http") | Some("https") => {}
+                        _ => {
+                            return Err(format!(
+                                "gpuGroup {gname}: preempt.httpHook must start with http:// or https://"
+                            ))
+                        }
+                    }
+                    if uri.host().is_none() {
+                        return Err(format!("gpuGroup {gname}: preempt.httpHook has no host"));
+                    }
+                }
+                if let Some(env) = &p.http_hook_token_env {
+                    match std::env::var(env) {
+                        Ok(v) if !v.is_empty() => p.http_hook_token = Some(v),
+                        _ => {
+                            return Err(format!(
+                                "gpuGroup {gname}: httpHookTokenEnv names {env}, but that environment variable is not set"
+                            ))
+                        }
+                    }
+                }
+            }
+        }
         let mut names = HashSet::new();
         for b in &mut self.backends {
             if b.name.trim().is_empty() {
@@ -289,6 +404,14 @@ impl Config {
                 }
             }
             b.models = models;
+            if let Some(g) = &b.gpu_group {
+                if !self.gpu_groups.contains_key(g) {
+                    return Err(format!(
+                        "backend {}: gpuGroup \"{g}\" is not defined in gpuGroups",
+                        b.name
+                    ));
+                }
+            }
             if let Some(env) = &b.token_env {
                 match std::env::var(env) {
                     Ok(v) if !v.is_empty() => b.token = Some(v),

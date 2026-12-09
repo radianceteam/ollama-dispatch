@@ -363,15 +363,28 @@ enum Next {
     Data(Bytes),
     End,
     Gone,
+    Preempted,
     Timeout,
     Err(String),
 }
 
-async fn next_chunk(body: &mut Incoming, out: &mut Out, deadline: Instant) -> Next {
+async fn preempt_wait(rx: &mut oneshot::Receiver<()>) {
+    if rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn next_chunk(
+    body: &mut Incoming,
+    out: &mut Out,
+    preempt_rx: &mut oneshot::Receiver<()>,
+    deadline: Instant,
+) -> Next {
     let dl = tokio::time::Instant::from_std(deadline);
     loop {
         tokio::select! {
             _ = out.gone() => return Next::Gone,
+            _ = preempt_wait(preempt_rx) => return Next::Preempted,
             _ = tokio::time::sleep_until(dl) => return Next::Timeout,
             f = body.frame() => match f {
                 None => return Next::End,
@@ -391,6 +404,7 @@ async fn next_chunk(body: &mut Incoming, out: &mut Out, deadline: Instant) -> Ne
 enum Outcome {
     Done,
     Gone,
+    Preempted,
     Timeout,
     UpErr(String),
 }
@@ -401,9 +415,24 @@ pub enum Flow {
 }
 
 /// Run one admitted request to the end. Holds the slot until it returns.
-pub async fn run(shared: Arc<Shared>, mut job: Job, mut slot: Slot, wait_ms: u64) {
+pub async fn run(
+    shared: Arc<Shared>,
+    mut job: Job,
+    mut slot: Slot,
+    wait_ms: u64,
+    mut preempt_rx: oneshot::Receiver<()>,
+) {
     let started = Instant::now();
-    match run_inner(&shared, &mut job, &mut slot, wait_ms, started).await {
+    match run_inner(
+        &shared,
+        &mut job,
+        &mut slot,
+        wait_ms,
+        started,
+        &mut preempt_rx,
+    )
+    .await
+    {
         Flow::Finished => {
             job.access.run_ms = Some(started.elapsed().as_millis() as u64);
             drop(slot);
@@ -422,11 +451,43 @@ async fn run_inner(
     slot: &mut Slot,
     wait_ms: u64,
     started: Instant,
+    preempt_rx: &mut oneshot::Receiver<()>,
 ) -> Flow {
     job.attempts += 1;
     let deadline = started + Duration::from_secs_f64(shared.cfg.upstream_max_seconds);
     let b = slot.backend;
     let bname = shared.cfg.backends[b].name.clone();
+
+    if let Some(group) = shared.cfg.backends[b].gpu_group.clone() {
+        let prep = {
+            let closed = async {
+                match job.resp_tx.as_mut() {
+                    Some(t) => t.closed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                r = crate::gpu::prepare_gpu(shared, &group, b) => Some(Ok(r)),
+                _ = closed => None,
+                _ = preempt_wait(preempt_rx) => Some(Err(())),
+            }
+        };
+        match prep {
+            None => {
+                mark_cancelled(shared, job);
+                return Flow::Finished;
+            }
+            Some(Err(())) => {
+                early_preempt(shared, job);
+                return Flow::Finished;
+            }
+            Some(Ok(Err(e))) => {
+                early_fail(shared, job, &Outcome::UpErr(e));
+                return Flow::Finished;
+            }
+            Some(Ok(Ok(()))) => {}
+        }
+    }
 
     let sent = {
         let closed = async {
@@ -436,8 +497,9 @@ async fn run_inner(
             }
         };
         tokio::select! {
-            r = send(shared, b, Method::POST, job.path, job.upstream_body.clone(), deadline) => Some(r),
+            r = send(shared, b, Method::POST, job.path, job.upstream_body.clone(), deadline) => Some(Ok(r)),
             _ = closed => None,
+            _ = preempt_wait(preempt_rx) => Some(Err(())),
         }
     };
 
@@ -446,7 +508,11 @@ async fn run_inner(
             mark_cancelled(shared, job);
             return Flow::Finished;
         }
-        Some(Err(UpError::Retryable(why))) => {
+        Some(Err(())) => {
+            early_preempt(shared, job);
+            return Flow::Finished;
+        }
+        Some(Ok(Err(UpError::Retryable(why)))) => {
             shared.set_health(b, false);
             shared.log.event(
                 "upstream_retry",
@@ -465,15 +531,15 @@ async fn run_inner(
             );
             return Flow::Finished;
         }
-        Some(Err(UpError::Timeout)) => {
+        Some(Ok(Err(UpError::Timeout))) => {
             early_fail(shared, job, &Outcome::Timeout);
             return Flow::Finished;
         }
-        Some(Err(UpError::Failed(m))) => {
+        Some(Ok(Err(UpError::Failed(m)))) => {
             early_fail(shared, job, &Outcome::UpErr(m));
             return Flow::Finished;
         }
-        Some(Ok(x)) => x,
+        Some(Ok(Ok(x))) => x,
     };
     let _conn = conn;
     let mut out = Out {
@@ -498,7 +564,7 @@ async fn run_inner(
             "content-type",
             ctype.unwrap_or_else(|| "application/json".into()),
         ));
-        match collect(&mut body, &mut out, deadline, 1024 * 1024).await {
+        match collect(&mut body, &mut out, preempt_rx, deadline, 1024 * 1024).await {
             Ok(bytes) => {
                 out.full(status, &hdrs, Bytes::from(bytes));
                 Outcome::Done
@@ -508,14 +574,20 @@ async fn run_inner(
     } else {
         match job.kind {
             Kind::Chat | Kind::Generate => {
-                ndjson(job, slot, &mut out, &mut body, &mut hdrs, deadline).await
+                ndjson(
+                    job, slot, &mut out, &mut body, &mut hdrs, preempt_rx, deadline,
+                )
+                .await
             }
             Kind::V1Chat if job.client_stream => {
-                sse(job, slot, &mut out, &mut body, &mut hdrs, ctype, deadline).await
+                sse(
+                    job, slot, &mut out, &mut body, &mut hdrs, ctype, preempt_rx, deadline,
+                )
+                .await
             }
             Kind::V1Chat | Kind::Embed | Kind::V1Embed => {
                 whole(
-                    job, slot, &mut out, &mut body, &mut hdrs, ctype, status, deadline,
+                    job, slot, &mut out, &mut body, &mut hdrs, ctype, status, preempt_rx, deadline,
                 )
                 .await
             }
@@ -529,6 +601,7 @@ async fn run_inner(
             }
         }
         Outcome::Gone => mark_cancelled(shared, job),
+        Outcome::Preempted => preempt_out(shared, job, &mut out),
         other => fail(shared, job, &other, &mut out, deadline_secs(shared)),
     }
     Flow::Finished
@@ -544,6 +617,45 @@ fn early_fail(shared: &Shared, job: &mut Job, o: &Outcome) {
         body_tx: None,
     };
     fail(shared, job, o, &mut out, deadline_secs(shared));
+}
+
+fn early_preempt(shared: &Shared, job: &mut Job) {
+    let mut out = Out {
+        resp_tx: job.resp_tx.take(),
+        body_tx: None,
+    };
+    preempt_out(shared, job, &mut out);
+}
+
+fn preempt_out(shared: &Shared, job: &mut Job, out: &mut Out) {
+    shared.note_preempted();
+    let msg = "The request was preempted by a higher-priority workload sharing this GPU. Retry in a few seconds.";
+    if out.started() {
+        let line = if job.v1 {
+            let v = json!({"error": {"message": msg, "type": "server_error", "code": "preempted"}});
+            format!("data: {v}\n\n")
+        } else {
+            format!("{}\n", json!({"error": msg}))
+        };
+        if let Some(tx) = &out.body_tx {
+            let _ = tx.try_send(Bytes::from(line));
+        }
+        out.end();
+        if job.access.status == 0 {
+            job.access.status = 200;
+        }
+    } else if !out.answered() {
+        job.access.status = 503;
+        if let Some(tx) = out.resp_tx.take() {
+            let _ = tx.send(crate::http::error_response(
+                job.v1,
+                503,
+                "preempted",
+                msg,
+                Some(5),
+            ));
+        }
+    }
 }
 
 fn mark_cancelled(shared: &Shared, job: &mut Job) {
@@ -599,12 +711,13 @@ fn fail(shared: &Shared, job: &mut Job, o: &Outcome, out: &mut Out, max_secs: f6
 async fn collect(
     body: &mut Incoming,
     out: &mut Out,
+    preempt_rx: &mut oneshot::Receiver<()>,
     deadline: Instant,
     cap: usize,
 ) -> Result<Vec<u8>, Outcome> {
     let mut v = Vec::new();
     loop {
-        match next_chunk(body, out, deadline).await {
+        match next_chunk(body, out, preempt_rx, deadline).await {
             Next::Data(d) => {
                 if v.len() + d.len() > cap {
                     return Err(Outcome::UpErr(
@@ -615,6 +728,7 @@ async fn collect(
             }
             Next::End => return Ok(v),
             Next::Gone => return Err(Outcome::Gone),
+            Next::Preempted => return Err(Outcome::Preempted),
             Next::Timeout => return Err(Outcome::Timeout),
             Next::Err(e) => return Err(Outcome::UpErr(e)),
         }
@@ -713,6 +827,7 @@ async fn ndjson(
     out: &mut Out,
     body: &mut Incoming,
     hdrs: &mut Headers,
+    preempt_rx: &mut oneshot::Receiver<()>,
     deadline: Instant,
 ) -> Outcome {
     hdrs.push((
@@ -730,7 +845,7 @@ async fn ndjson(
     let mut nd = Nd::default();
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        match next_chunk(body, out, deadline).await {
+        match next_chunk(body, out, preempt_rx, deadline).await {
             Next::Data(d) => {
                 buf.extend_from_slice(&d);
                 while let Some(nl) = buf.iter().position(|c| *c == b'\n') {
@@ -747,6 +862,7 @@ async fn ndjson(
                 break;
             }
             Next::Gone => return Outcome::Gone,
+            Next::Preempted => return Outcome::Preempted,
             Next::Timeout => return Outcome::Timeout,
             Next::Err(e) => return Outcome::UpErr(e),
         }
@@ -812,6 +928,7 @@ async fn ndjson(
     Outcome::Done
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sse(
     job: &mut Job,
     slot: &mut Slot,
@@ -819,6 +936,7 @@ async fn sse(
     body: &mut Incoming,
     hdrs: &mut Headers,
     ctype: Option<String>,
+    preempt_rx: &mut oneshot::Receiver<()>,
     deadline: Instant,
 ) -> Outcome {
     hdrs.push((
@@ -832,7 +950,7 @@ async fn sse(
     let mut first = false;
     let mut tail: Vec<u8> = Vec::new();
     loop {
-        match next_chunk(body, out, deadline).await {
+        match next_chunk(body, out, preempt_rx, deadline).await {
             Next::Data(d) => {
                 if !first {
                     first = true;
@@ -860,6 +978,7 @@ async fn sse(
             }
             Next::End => break,
             Next::Gone => return Outcome::Gone,
+            Next::Preempted => return Outcome::Preempted,
             Next::Timeout => return Outcome::Timeout,
             Next::Err(e) => return Outcome::UpErr(e),
         }
@@ -878,9 +997,10 @@ async fn whole(
     hdrs: &mut Headers,
     ctype: Option<String>,
     status: u16,
+    preempt_rx: &mut oneshot::Receiver<()>,
     deadline: Instant,
 ) -> Outcome {
-    let bytes = match collect(body, out, deadline, 512 * 1024 * 1024).await {
+    let bytes = match collect(body, out, preempt_rx, deadline, 512 * 1024 * 1024).await {
         Ok(b) => b,
         Err(o) => return o,
     };

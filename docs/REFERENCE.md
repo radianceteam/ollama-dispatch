@@ -145,10 +145,55 @@ anywhere) and a ready `clients.json` entry holding its sha256. The clients file 
 Per backend: `name`, `url` (`http://` or `https://`), `tokenEnv` (name of an environment
 variable whose value is sent as `Authorization: Bearer ...`, for remote backends), `maxInFlight`,
 `reserveInteractive` (slots that batch requests may not take; must be below `maxInFlight`),
-`embedMaxInFlight`, and `models`: the models **pinned** on this backend, each with its `context`
+`embedMaxInFlight`, optional `gpuGroup` / `gpuPriority` / `unloadOnYield`, and `models`: the models **pinned** on this backend, each with its `context`
 (and `embed: true` for embedding models). A model is only ever sent to a backend that pins it;
 anything else is a 404. Make sure the model is already pulled on the backend: the dispatcher
 never pulls.
+
+### Shared GPU preemption (`gpuGroups`)
+
+Multiple backends (Ollama, vLLM, SGLang, Strata, etc.) and external GPU containers can share one
+physical GPU by assigning them to a named entry in `gpuGroups`:
+
+```json
+{
+  "gpuGroups": {
+    "rtx3090": {
+      "preempt": {
+        "dockerLabel": "ollama-dispatch.preemptible=rtx3090",
+        "dockerSocket": "/var/run/docker.sock",
+        "dockerSignal": "SIGKILL",
+        "timeoutSeconds": 10,
+        "settleMillis": 300
+      }
+    }
+  },
+  "backends": [
+    {
+      "name": "prod-ollama",
+      "url": "http://ollama:11434",
+      "gpuGroup": "rtx3090",
+      "gpuPriority": 100,
+      "maxInFlight": 1,
+      "reserveInteractive": 0,
+      "models": { "mistral-small3.2:latest": { "context": 32768 } }
+    }
+  ]
+}
+```
+
+- **Between managed backends in the same `gpuGroup`:** only one backend uses the GPU at a time.
+  When a request arrives for a higher `gpuPriority` backend, in-flight requests on the lower-priority
+  backend are aborted immediately (503 `preempted`, `Retry-After: 5`), and if the yielded backend
+  sets `unloadOnYield: true`, its loaded Ollama models are unloaded (`keep_alive: 0`) before the
+  higher-priority request is sent.
+- **External / non-Ollama pods:** if `preempt` sets `dockerLabel` (queries Docker directly over
+  `dockerSocket`, kills matching running containers with `dockerSignal`, and waits for exit) and/or
+  `httpHook` (`POST` JSON `{"group", "backend", "reason": "preempt"}`, optional `httpHookTokenEnv`),
+  the dispatcher preempts external pods before forwarding a request whenever the group was idle.
+- `GET /status` exposes `gpuGroups.<name>.idle` (true only when no requests are in flight, no
+  requests are queued for the group, and no models are loaded) so external batch/benchmark runners
+  know when the GPU is free again.
 
 Admission rules, in short: a request goes to a healthy backend that pins its model and has a
 free slot (batch requests need a slot beyond the reserved ones). A long request also needs that

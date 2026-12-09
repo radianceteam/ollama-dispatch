@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backends;
 pub mod config;
 pub mod estimate;
+pub mod gpu;
 pub mod handlers;
 pub mod http;
 pub mod log;

@@ -4,6 +4,7 @@
 
 use crate::backends::BackendState;
 use crate::config::{normalize_model, Class, Client, Config, ModelCfg};
+use crate::gpu::GpuGroupState;
 use crate::http::{error_response, Resp};
 use crate::log::{now_iso, Access, Log};
 use crate::upstream::{self, Connector, Endpoint};
@@ -146,6 +147,7 @@ pub struct Counters {
     pub guard413: u64,
     pub not_pinned404: u64,
     pub upstream502: u64,
+    pub preempted503: u64,
     pub stripped_options: BTreeMap<String, u64>,
 }
 
@@ -153,6 +155,8 @@ type ClassQueues = Vec<VecDeque<Job>>; // per client
 
 pub struct State {
     pub backends: Vec<BackendState>,
+    pub gpu_groups: BTreeMap<String, GpuGroupState>,
+    active_cancels: HashMap<u64, (usize, oneshot::Sender<()>)>,
     queues: [[ClassQueues; 2]; 2], // [lane][class][client]
     rr: [[usize; 2]; 2],
     next_id: u64,
@@ -169,6 +173,7 @@ pub struct Shared {
     pub pinned: BTreeMap<String, ModelCfg>,
     pub endpoints: Vec<Endpoint>,
     pub connector: Connector,
+    pub gpu_gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     state: Mutex<State>,
 }
 
@@ -181,8 +186,20 @@ impl Shared {
             .iter()
             .map(Endpoint::from_cfg)
             .collect::<Result<Vec<_>, _>>()?;
+        let gpu_groups: BTreeMap<String, GpuGroupState> = cfg
+            .gpu_groups
+            .keys()
+            .map(|k| (k.clone(), GpuGroupState::new()))
+            .collect();
+        let gpu_gates: HashMap<String, Arc<tokio::sync::Mutex<()>>> = cfg
+            .gpu_groups
+            .keys()
+            .map(|k| (k.clone(), Arc::new(tokio::sync::Mutex::new(()))))
+            .collect();
         let state = State {
             backends: cfg.backends.iter().map(|_| BackendState::new()).collect(),
+            gpu_groups,
+            active_cancels: HashMap::new(),
             queues: [[mk(), mk()], [mk(), mk()]],
             rr: [[0; 2]; 2],
             next_id: 1,
@@ -199,6 +216,7 @@ impl Shared {
             pinned,
             endpoints,
             connector: upstream::make_connector(),
+            gpu_gates,
             state: Mutex::new(state),
         }))
     }
@@ -407,6 +425,9 @@ impl Shared {
     pub fn note_502(&self) {
         self.lock().counters.upstream502 += 1;
     }
+    pub fn note_preempted(&self) {
+        self.lock().counters.preempted503 += 1;
+    }
 
     pub fn set_health(self: &Arc<Self>, b: usize, healthy: bool) {
         let mut st = self.lock();
@@ -460,6 +481,74 @@ impl Shared {
                 self.admit(st, lane, class, client, pos, b);
             }
         }
+        self.preempt_lower_priority_backends(st);
+    }
+
+    /// If any queued job can run on a healthy backend `hi` in a `gpuGroup` currently held by a
+    /// lower-priority backend `lo`, cancel in-flight jobs on `lo` so it yields the GPU immediately.
+    fn preempt_lower_priority_backends(&self, st: &mut State) {
+        if self.cfg.gpu_groups.is_empty() {
+            return;
+        }
+        let mut to_preempt: Vec<(usize, String, usize)> = Vec::new();
+        for lane in Lane::ALL {
+            for class in Class::ALL {
+                for dq in &st.queues[lane.idx()][class.idx()] {
+                    for job in dq {
+                        for (i, cb) in self.cfg.backends.iter().enumerate() {
+                            let Some(g) = cb.gpu_group.as_deref() else {
+                                continue;
+                            };
+                            if !st.backends[i].healthy || !cb.models.contains_key(&job.model) {
+                                continue;
+                            }
+                            let Some(gs) = st.gpu_groups.get(g) else {
+                                continue;
+                            };
+                            if gs.active_count > 0 {
+                                if let Some(cur) = gs.active_backend {
+                                    if cur != i
+                                        && cb.gpu_priority > self.cfg.backends[cur].gpu_priority
+                                        && !to_preempt.iter().any(|(b, _, _)| *b == cur)
+                                    {
+                                        to_preempt.push((cur, g.to_string(), i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (lo_backend, group, hi_backend) in to_preempt {
+            let ids: Vec<u64> = st
+                .active_cancels
+                .iter()
+                .filter(|(_, (b, _))| *b == lo_backend)
+                .map(|(id, _)| *id)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for id in &ids {
+                if let Some((_, tx)) = st.active_cancels.remove(id) {
+                    let _ = tx.send(());
+                }
+            }
+            if let Some(gs) = st.gpu_groups.get_mut(&group) {
+                gs.preemptions += 1;
+                gs.last_preempt_at = Some(now_iso());
+            }
+            self.log.event(
+                "gpu_preempt",
+                json!({
+                    "group": group,
+                    "backend": self.cfg.backends[hi_backend].name,
+                    "preemptedBackend": self.cfg.backends[lo_backend].name,
+                    "cancelledJobs": ids.len(),
+                }),
+            );
+        }
     }
 
     /// First request, in class order then client round-robin order, that has an admissible backend.
@@ -495,6 +584,13 @@ impl Shared {
             let bs = &st.backends[i];
             if !bs.healthy || !cb.models.contains_key(&job.model) {
                 continue;
+            }
+            if let Some(g) = &cb.gpu_group {
+                if let Some(gs) = st.gpu_groups.get(g) {
+                    if gs.active_count > 0 && gs.active_backend != Some(i) {
+                        continue;
+                    }
+                }
             }
             let load = match job.lane {
                 Lane::Chat => {
@@ -570,6 +666,14 @@ impl Shared {
             }
             Lane::Embed => bs.embed_in_flight += 1,
         }
+        if let Some(g) = &self.cfg.backends[b].gpu_group {
+            if let Some(gs) = st.gpu_groups.get_mut(g) {
+                gs.active_count += 1;
+                gs.active_backend = Some(b);
+            }
+        }
+        let (preempt_tx, preempt_rx) = oneshot::channel();
+        st.active_cancels.insert(job.id, (b, preempt_tx));
         st.running += 1;
         st.counters.admitted += 1;
         let w = st.waits.entry((class.idx(), client)).or_default();
@@ -581,13 +685,14 @@ impl Shared {
         job.access.wait_ms = Some(wait);
         let slot = Slot {
             shared: self.clone(),
+            job_id: job.id,
             backend: b,
             lane,
             class,
             long: job.long,
             prefill_open,
         };
-        tokio::spawn(upstream::run(self.clone(), job, slot, wait));
+        tokio::spawn(upstream::run(self.clone(), job, slot, wait, preempt_rx));
     }
 
     // ---- /status -----------------------------------------------------------------------
@@ -652,9 +757,48 @@ impl Shared {
             }
             waits.insert(class.name().into(), Value::Object(per_client));
         }
+        let mut gpu_groups = serde_json::Map::new();
+        for (gname, gs) in &st.gpu_groups {
+            let group_backends: Vec<usize> = self
+                .cfg
+                .backends
+                .iter()
+                .enumerate()
+                .filter(|(_, cb)| cb.gpu_group.as_deref() == Some(gname.as_str()))
+                .map(|(i, _)| i)
+                .collect();
+            let any_loaded = group_backends
+                .iter()
+                .any(|&i| !st.backends[i].loaded.is_empty());
+            let any_queued = Lane::ALL.iter().any(|l| {
+                Class::ALL.iter().any(|cl| {
+                    st.queues[l.idx()][cl.idx()].iter().any(|dq| {
+                        dq.iter().any(|j| {
+                            group_backends
+                                .iter()
+                                .any(|&i| self.cfg.backends[i].models.contains_key(&j.model))
+                        })
+                    })
+                })
+            });
+            let idle = gs.active_count == 0 && !any_loaded && !any_queued;
+            let active_backend = gs.active_backend.map(|i| self.cfg.backends[i].name.clone());
+            gpu_groups.insert(
+                gname.clone(),
+                json!({
+                    "idle": idle,
+                    "activeBackend": active_backend,
+                    "inFlight": gs.active_count,
+                    "modelsLoaded": any_loaded,
+                    "preemptions": gs.preemptions,
+                    "lastPreemptAt": gs.last_preempt_at,
+                }),
+            );
+        }
         let c = &st.counters;
         json!({
             "backends": backends,
+            "gpuGroups": gpu_groups,
             "queues": queues,
             "waitsMs": waits,
             "counters": {
@@ -666,6 +810,7 @@ impl Shared {
                 "guard413": c.guard413,
                 "notPinned404": c.not_pinned404,
                 "upstream502": c.upstream502,
+                "preempted503": c.preempted503,
                 "strippedOptions": c.stripped_options,
             },
             "draining": st.draining,
@@ -694,6 +839,7 @@ impl Drop for QueueGuard {
 /// A place on a backend. Everything is given back when it drops, however the task ends.
 pub struct Slot {
     shared: Arc<Shared>,
+    job_id: u64,
     pub backend: usize,
     lane: Lane,
     class: Class,
@@ -722,6 +868,7 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut st = self.shared.lock();
+        st.active_cancels.remove(&self.job_id);
         let bs = &mut st.backends[self.backend];
         match self.lane {
             Lane::Chat => {
@@ -738,6 +885,15 @@ impl Drop for Slot {
                 }
             }
             Lane::Embed => bs.embed_in_flight = bs.embed_in_flight.saturating_sub(1),
+        }
+        if let Some(g) = &self.shared.cfg.backends[self.backend].gpu_group {
+            if let Some(gs) = st.gpu_groups.get_mut(g) {
+                gs.active_count = gs.active_count.saturating_sub(1);
+                if gs.active_count == 0 {
+                    gs.active_backend = None;
+                    gs.external_may_hold = true;
+                }
+            }
         }
         st.running = st.running.saturating_sub(1);
         self.shared.pump_locked(&mut st);
