@@ -81,6 +81,9 @@ Management paths (`/api/pull`, `/api/delete`, …) are refused.
   - a long prompt waits while urgent work is pending, up to `longAgingSeconds`.
 - Several backends and hosts work behind one queue. Models are pinned per backend, and the server
   that already has the model loaded is preferred.
+- Shared GPUs (`gpuGroups`): a higher-priority backend preempts lower-priority in-flight work
+  (unloading Ollama models via `unloadOnYield`) and can yield external non-Ollama containers
+  (vLLM, Strata, PyTorch, etc.) via Docker's Unix socket or an HTTP hook before dispatching.
 - Options that reload the model (`num_ctx`, `num_thread`, …) are stripped, and `keep_alive` is
   pinned.
 - If the client hangs up, the request to Ollama is dropped too.
