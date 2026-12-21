@@ -11,6 +11,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request};
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -281,6 +282,29 @@ async fn queued(
         }
     }
 
+    // Content-Encoding (identity or gzip).
+    let gzip_body = match req
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+    {
+        None => false,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "identity" => false,
+            "gzip" => true,
+            _ => {
+                return refuse(
+                    access,
+                    v1,
+                    415,
+                    "unsupported_encoding",
+                    "Unsupported Content-Encoding. Supported: identity, gzip.",
+                    None,
+                )
+            }
+        },
+    };
+
     // Body.
     let raw = match read_limited(req.into_body(), cfg.max_body_bytes).await {
         Ok(b) => b,
@@ -307,6 +331,39 @@ async fn queued(
                 None,
             )
         }
+    };
+    let raw = if gzip_body {
+        let mut decompressed = Vec::new();
+        let decoder = flate2::read::GzDecoder::new(raw.as_ref());
+        if let Err(e) = decoder
+            .take((cfg.max_body_bytes as u64) + 1)
+            .read_to_end(&mut decompressed)
+        {
+            return refuse(
+                access,
+                v1,
+                400,
+                "bad_body",
+                &format!("Cannot decompress gzip request body: {e}"),
+                None,
+            );
+        }
+        if decompressed.len() > cfg.max_body_bytes {
+            return refuse(
+                access,
+                v1,
+                413,
+                "request_too_large",
+                &format!(
+                    "The decompressed request body is larger than the limit of {} bytes.",
+                    cfg.max_body_bytes
+                ),
+                None,
+            );
+        }
+        Bytes::from(decompressed)
+    } else {
+        raw
     };
     let mut body: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,

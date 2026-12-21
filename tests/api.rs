@@ -626,3 +626,89 @@ async fn t17_openai_compatible_endpoint() {
     assert_eq!(l["evalCount"], 3);
     d.stop().await;
 }
+
+async fn post_raw_bytes(
+    addr: std::net::SocketAddr,
+    client: &str,
+    path: &str,
+    content_encoding: Option<&str>,
+    body: Vec<u8>,
+) -> (u16, Value) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+    let (mut sender, conn) = http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", addr.to_string())
+        .header("authorization", format!("Bearer {}", key(client)))
+        .header("content-type", "application/json");
+    if let Some(enc) = content_encoding {
+        builder = builder.header("content-encoding", enc);
+    }
+    let req = builder.body(Full::new(Bytes::from(body))).unwrap();
+    let res = sender.send_request(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn t18_gzip_request_body() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let (_mock, d) = one_backend_with(4, 1, 8000, json!({"maxBodyBytes": 1024})).await;
+
+    // 1. Valid gzip request -> 200
+    let payload = chat_body(M, "gz|tok=2", 0, Some(false)).to_string();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(payload.as_bytes()).unwrap();
+    let gz = enc.finish().unwrap();
+    let (st, j) = post_raw_bytes(d.addr, "alpha", "/api/chat", Some("gzip"), gz).await;
+    assert_eq!(st, 200, "body: {j}");
+    assert_eq!(j["done"], true);
+
+    // 2. Corrupt gzip body -> 400
+    let (st, j) = post_raw_bytes(
+        d.addr,
+        "alpha",
+        "/api/chat",
+        Some("gzip"),
+        b"not valid gzip".to_vec(),
+    )
+    .await;
+    assert_eq!(st, 400, "body: {j}");
+
+    // 3. Gzip bomb exceeding maxBodyBytes (1024) after decompression -> 413
+    let bomb_json = chat_body(M, &"x".repeat(4096), 0, Some(false)).to_string();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(bomb_json.as_bytes()).unwrap();
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 1024, "compressed bomb should fit under limit");
+    let (st, j) = post_raw_bytes(d.addr, "alpha", "/api/chat", Some("gzip"), bomb).await;
+    assert_eq!(st, 413, "body: {j}");
+
+    // 4. Unsupported Content-Encoding -> 415
+    let (st, j) = post_raw_bytes(
+        d.addr,
+        "alpha",
+        "/api/chat",
+        Some("br"),
+        payload.into_bytes(),
+    )
+    .await;
+    assert_eq!(st, 415, "body: {j}");
+
+    d.stop().await;
+}

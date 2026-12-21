@@ -1,6 +1,6 @@
 [package]
 name = "ollama-dispatch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "A small dispatcher in front of Ollama: per-client keys, priority classes, admission control and guards"
 license = "MIT"
@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 bytes = "1.12.2"
+flate2 = "1.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "server", "client"] }
 hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "ring", "webpki-tokio"] }
